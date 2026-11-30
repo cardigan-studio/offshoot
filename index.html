@@ -10,7 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #efefef;
+      --bg: #f2f4f2;               /* matches the video's background */
       --ink: #131313;
       /* Everything scales with viewport width, based on a 1440px-wide design. */
       --u: calc(100vw / 1440);
@@ -34,6 +34,7 @@
     .stage {
       position: fixed;
       inset: 0;
+      overflow: hidden;
       cursor: grab;
       touch-action: pan-y;          /* horizontal drags are ours, vertical scroll stays native */
       user-select: none;
@@ -48,6 +49,27 @@
       height: 100%;
       object-fit: cover;
       pointer-events: none;
+      opacity: 0;
+      transition: opacity 1.4s ease-in-out;
+    }
+    .stage.is-loaded video { opacity: 1; }
+
+    /* Tiny blurred first frame, shown until the video is ready. */
+    .stage .placeholder {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+      filter: blur(2.5vmax);
+      transform: scale(1.06);         /* keeps the blur's soft edges off screen */
+      transition: visibility 0s 1.4s; /* dropped once the video has faded in */
+    }
+    .stage.is-loaded .placeholder { visibility: hidden; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .stage video { transition-duration: 0.3s; }
     }
 
     .logo {
@@ -102,8 +124,9 @@
   </style>
 </head>
 <body>
-  <main class="stage" id="stage" aria-label="Drag horizontally to rotate the tree">
-    <video id="tree" src="tree-rotation.mp4" muted playsinline preload="auto" disablepictureinpicture></video>
+  <main class="stage" id="stage" aria-label="Slowly rotating tree. Drag horizontally to rotate it">
+    <img class="placeholder" alt="" aria-hidden="true" draggable="false" src="data:image/webp;base64,UklGRmYCAABXRUJQVlA4WAoAAAAgAAAAFwAADwAASUNDUMgBAAAAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADZWUDggeAAAABAEAJ0BKhgAEAA+tUqeSackIqEwCADgFolpAAPh+g6lOx16AVtb9GbwAP73Br9nvYSIcGT0uk1CfCvTQAv3iginoQGHrZM8T3vHuKXZfi3MiYZ2hZQv4npSCj4x3A++vrViVBlkyeCQo5Bn3qTqN/BhKf5agAAAAA==">
+    <video id="tree" src="tree-rotation.mp4" muted loop playsinline preload="auto" disablepictureinpicture></video>
   </main>
 
   <img class="logo" src="Logo.svg" alt="Offshoot" width="368" height="80">
@@ -118,52 +141,98 @@
       const stage = document.getElementById('stage');
       const video = document.getElementById('tree');
 
-      // How many full loops one viewport-width drag covers.
-      const LOOPS_PER_WIDTH = 1;
-      // Higher = snappier. Used for both drag smoothing and the return to frame 0.
-      const FOLLOW = 14;   // while dragging
-      const RETURN = 4;    // easing back to the first frame after release
+      const SPIN = 1;              // idle speed, as a multiple of the video's normal speed
+      const LOOPS_PER_WIDTH = 1;   // full rotations per viewport-width drag
+      const FOLLOW = 10;           // drag easing: higher = tighter to the pointer
+      const SETTLE = 2;            // release easing: higher = returns to the idle spin sooner
 
+      const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+      const idleSpeed = () => (reduceMotion.matches ? 0 : SPIN);
+
+      // 'spin'   the browser plays the video (smoother than seeking every frame)
+      // 'drag'   time eases after the pointer
+      // 'settle' drag momentum eases back into the idle speed
+      let mode = 'settle';
       let duration = 0;
-      let target = 0;      // time we want to show (unwrapped, may go <0 or >duration)
-      let shown = 0;       // smoothed time actually applied (unwrapped)
-      let dragging = false;
+      let time = 0;        // unwrapped position in seconds
+      let velocity = 0;    // video seconds per second
+      let target = 0;
       let startX = 0;
-      let startTarget = 0;
+      let startTime = 0;
+      let pointerId = null;
       let last = performance.now();
+      let playPending = false;
+      let canPlay = true;  // false if the browser blocks playback; we then spin by seeking
 
       const wrap = (t) => ((t % duration) + duration) % duration;
 
-      video.addEventListener('loadedmetadata', () => {
+      const init = () => {
         duration = video.duration;
-        video.pause();
-        video.currentTime = 0;
-      });
+        // Servers without HTTP range support (e.g. python -m http.server) make the
+        // video unseekable, so load it into memory instead.
+        const s = video.seekable;
+        const seekable = s.length && s.end(s.length - 1) > duration - 0.1;
+        if (!seekable && !video.src.startsWith('blob:')) {
+          duration = 0;            // hold interaction until the copy is ready
+          fetch(video.src)
+            .then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); })
+            .then((b) => { video.src = URL.createObjectURL(b); })
+            .catch(() => { duration = video.duration; reveal(); });
+        } else if (video.currentTime === 0) {
+          video.currentTime = 0.001; // makes iOS decode a frame even before playback
+        }
+      };
+
+      // Fade from the blurred placeholder once a real frame is on screen.
+      const reveal = () => {
+        if (duration && video.readyState >= 2) stage.classList.add('is-loaded');
+      };
+      for (const type of ['loadeddata', 'seeked', 'playing']) video.addEventListener(type, reveal);
+
+      video.addEventListener('loadedmetadata', init);
+      if (video.readyState >= 1) { init(); reveal(); }
+
+      function play() {
+        if (playPending) return;
+        playPending = true;
+        video.playbackRate = SPIN;
+        video.play()
+          .catch((err) => {
+            if (err.name !== 'AbortError') {
+              canPlay = false;
+              if (mode === 'spin') mode = 'settle';
+            }
+          })
+          .finally(() => {
+            playPending = false;
+            if (mode !== 'spin') video.pause();
+          });
+      }
 
       stage.addEventListener('pointerdown', (e) => {
-        if (!duration) return;
-        dragging = true;
+        if (!duration || pointerId !== null || e.button !== 0) return;
+        if (mode === 'spin') time = video.currentTime;
+        video.pause();
+        mode = 'drag';
+        pointerId = e.pointerId;
         startX = e.clientX;
-        target = shown;          // pick up wherever the tree currently is
-        startTarget = shown;
+        startTime = target = time;
+        canPlay = true;            // a gesture may unlock playback
         stage.setPointerCapture(e.pointerId);
         stage.classList.add('is-dragging');
       });
 
       stage.addEventListener('pointermove', (e) => {
-        if (!dragging) return;
-        const dx = e.clientX - startX;
-        target = startTarget + (dx / window.innerWidth) * duration * LOOPS_PER_WIDTH;
+        if (e.pointerId !== pointerId) return;
+        target = startTime + ((e.clientX - startX) / window.innerWidth) * duration * LOOPS_PER_WIDTH;
       });
 
-      const release = () => {
-        if (!dragging) return;
-        dragging = false;
+      const release = (e) => {
+        if (e.pointerId !== pointerId) return;
+        pointerId = null;
+        mode = 'settle';
+        velocity = Math.max(-duration, Math.min(duration, velocity));
         stage.classList.remove('is-dragging');
-
-        // Re-base both values into [0, duration) and head back to frame 0
-        // along the shortest way around the loop.
-        shown = wrap(shown);
       };
       stage.addEventListener('pointerup', release);
       stage.addEventListener('pointercancel', release);
@@ -172,24 +241,42 @@
       function tick(now) {
         const dt = Math.min((now - last) / 1000, 0.1);
         last = now;
-
-        if (duration) {
-          if (!dragging) {
-            // Home is frame 0 — either the start, or the end of the loop (same frame).
-            target = shown > duration / 2 ? duration : 0;
-          }
-          const k = 1 - Math.exp(-(dragging ? FOLLOW : RETURN) * dt);
-          shown += (target - shown) * k;
-
-          if (!dragging && Math.abs(target - shown) < 0.002) shown = target;
-
-          const t = Math.min(wrap(shown), duration - 0.001);
-          // Only issue a new seek once the previous one has landed, so seeks never pile up.
-          if (!video.seeking && Math.abs(video.currentTime - t) > 0.004) {
-            video.currentTime = t;
-          }
-        }
         requestAnimationFrame(tick);
+        if (!duration) return;
+
+        if (mode === 'spin') {
+          if (!idleSpeed()) {
+            time = video.currentTime;
+            video.pause();
+            mode = 'settle';
+          } else if (video.paused) {
+            play();                // e.g. the browser paused it in a background tab
+          }
+          return;
+        }
+
+        if (mode === 'drag') {
+          // Critically damped spring: eases in and out, never overshoots.
+          const d = time - target;
+          const c = (velocity + FOLLOW * d) * dt;
+          const decay = Math.exp(-FOLLOW * dt);
+          time = target + (d + c) * decay;
+          velocity = (velocity - FOLLOW * c) * decay;
+        } else {
+          velocity += (idleSpeed() - velocity) * (1 - Math.exp(-SETTLE * dt));
+          time += velocity * dt;
+        }
+
+        // Only seek once the previous seek has landed, so seeks never pile up.
+        const t = Math.min(wrap(time), duration - 0.001);
+        if (!video.seeking && Math.abs(video.currentTime - t) > 0.004) video.currentTime = t;
+
+        // Back at idle speed: hand over to native playback.
+        if (mode === 'settle' && canPlay && idleSpeed() && Math.abs(velocity - SPIN) < 0.03) {
+          velocity = SPIN;
+          mode = 'spin';
+          play();
+        }
       }
       requestAnimationFrame(tick);
     })();
