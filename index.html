@@ -36,7 +36,8 @@
       inset: 0;
       overflow: hidden;
       cursor: grab;
-      touch-action: pan-y;          /* horizontal drags are ours, vertical scroll stays native */
+      touch-action: pinch-zoom;     /* the page doesn't scroll, so every one-finger swipe is a drag */
+      -webkit-touch-callout: none;
       user-select: none;
       -webkit-user-select: none;
     }
@@ -87,7 +88,7 @@
       bottom: var(--gutter);
       text-align: right;
       font-size: max(12px, calc(14 * var(--u)));
-      line-height: 1.55;
+      line-height: 1.35;
     }
 
     .info a {
@@ -210,7 +211,7 @@
       }
 
       stage.addEventListener('pointerdown', (e) => {
-        if (!duration || pointerId !== null || e.button !== 0) return;
+        if (!duration || !e.isPrimary || e.button !== 0) return;
         if (mode === 'spin') time = video.currentTime;
         video.pause();
         mode = 'drag';
@@ -226,6 +227,11 @@
         if (e.pointerId !== pointerId) return;
         target = startTime + ((e.clientX - startX) / window.innerWidth) * duration * LOOPS_PER_WIDTH;
       });
+
+      // Backup for touch-action: stops the browser claiming a one-finger swipe.
+      stage.addEventListener('touchmove', (e) => {
+        if (e.touches.length === 1 && e.cancelable) e.preventDefault();
+      }, { passive: false });
 
       const release = (e) => {
         if (e.pointerId !== pointerId) return;
