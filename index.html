@@ -5,6 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Offshoot — Counsel for exceptional ventures</title>
   <meta name="description" content="Offshoot — Counsel for exceptional ventures.">
+  <link rel="icon" type="image/png" sizes="100x100" href="Asset/favicon.png">
+  <link rel="apple-touch-icon" href="Asset/apple-touch-icon.png">
+  <!-- Link previews. The image needs a full URL: update it if the site moves to another domain. -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Offshoot">
+  <meta property="og:title" content="Offshoot — Counsel for exceptional ventures">
+  <meta property="og:description" content="Counsel for exceptional ventures.">
+  <meta property="og:image" content="https://cardigan-studio.github.io/offshoot/Asset/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Offshoot logo beside a pine tree on a black background">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500&display=swap" rel="stylesheet">
@@ -28,6 +41,7 @@
       font-size: 14px;
       line-height: 1.5;
       overflow: hidden;
+      touch-action: pinch-zoom;     /* the page doesn't scroll, so every one-finger swipe is a drag */
       -webkit-font-smoothing: antialiased;
     }
 
@@ -36,7 +50,8 @@
       inset: 0;
       overflow: hidden;
       cursor: grab;
-      touch-action: pan-y;          /* horizontal drags are ours, vertical scroll stays native */
+      touch-action: pinch-zoom;
+      -webkit-touch-callout: none;
       user-select: none;
       -webkit-user-select: none;
     }
@@ -85,9 +100,10 @@
       position: fixed;
       right: var(--gutter);
       bottom: var(--gutter);
+      touch-action: pinch-zoom;     /* swipes that start on the text rotate the tree too */
       text-align: right;
       font-size: max(12px, calc(14 * var(--u)));
-      line-height: 1.55;
+      line-height: 1.35;
     }
 
     .info a {
@@ -124,9 +140,9 @@
   </style>
 </head>
 <body>
-  <main class="stage" id="stage" aria-label="Slowly rotating tree. Drag horizontally to rotate it">
+  <main class="stage" id="stage" aria-label="Slowly rotating tree. Drag, or swipe in any direction, to rotate it">
     <img class="placeholder" alt="" aria-hidden="true" draggable="false" src="data:image/webp;base64,UklGRmYCAABXRUJQVlA4WAoAAAAgAAAAFwAADwAASUNDUMgBAAAAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADZWUDggeAAAABAEAJ0BKhgAEAA+tUqeSackIqEwCADgFolpAAPh+g6lOx16AVtb9GbwAP73Br9nvYSIcGT0uk1CfCvTQAv3iginoQGHrZM8T3vHuKXZfi3MiYZ2hZQv4npSCj4x3A++vrViVBlkyeCQo5Bn3qTqN/BhKf5agAAAAA==">
-    <video id="tree" src="tree-rotation.mp4" muted loop playsinline preload="auto" disablepictureinpicture></video>
+    <video id="tree" autoplay muted loop playsinline preload="auto" disablepictureinpicture></video>
   </main>
 
   <img class="logo" src="Logo.svg" alt="Offshoot" width="368" height="80">
@@ -142,7 +158,8 @@
       const video = document.getElementById('tree');
 
       const SPIN = 1;              // idle speed, as a multiple of the video's normal speed
-      const LOOPS_PER_WIDTH = 1;   // full rotations per viewport-width drag
+      const LOOPS_PER_WIDTH = 1;   // full rotations per viewport-width drag or swipe
+      const AXIS_SLOP = 6;         // px a touch moves before it counts as horizontal or vertical
       const FOLLOW = 10;           // drag easing: higher = tighter to the pointer
       const SETTLE = 2;            // release easing: higher = returns to the idle spin sooner
 
@@ -152,32 +169,43 @@
       // 'spin'   the browser plays the video (smoother than seeking every frame)
       // 'drag'   time eases after the pointer
       // 'settle' drag momentum eases back into the idle speed
-      let mode = 'settle';
+      let mode = 'spin';
       let duration = 0;
       let time = 0;        // unwrapped position in seconds
-      let velocity = 0;    // video seconds per second
+      let velocity = SPIN; // video seconds per second
       let target = 0;
       let startX = 0;
+      let startY = 0;
+      let axis = 'x';      // 'x', 'y', or null while a touch hasn't picked a direction
       let startTime = 0;
       let pointerId = null;
+      let touchId = null;
       let last = performance.now();
       let playPending = false;
       let canPlay = true;  // false if the browser blocks playback; we then spin by seeking
 
       const wrap = (t) => ((t % duration) + duration) % duration;
 
+      let fetching = false;
+      const loadIntoMemory = () => {
+        if (fetching) return;
+        fetching = true;
+        duration = 0;              // hold interaction until the copy is ready
+        fetch(video.src)
+          .then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); })
+          .then((b) => { video.src = URL.createObjectURL(b); })
+          .catch(() => { duration = video.duration || 0; reveal(); });
+      };
+
       const init = () => {
         duration = video.duration;
+        canPlay = true;
         // Servers without HTTP range support (e.g. python -m http.server) make the
         // video unseekable, so load it into memory instead.
         const s = video.seekable;
         const seekable = s.length && s.end(s.length - 1) > duration - 0.1;
         if (!seekable && !video.src.startsWith('blob:')) {
-          duration = 0;            // hold interaction until the copy is ready
-          fetch(video.src)
-            .then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); })
-            .then((b) => { video.src = URL.createObjectURL(b); })
-            .catch(() => { duration = video.duration; reveal(); });
+          loadIntoMemory();
         } else if (video.currentTime === 0) {
           video.currentTime = 0.001; // makes iOS decode a frame even before playback
         }
@@ -190,7 +218,14 @@
       for (const type of ['loadeddata', 'seeked', 'playing']) video.addEventListener(type, reveal);
 
       video.addEventListener('loadedmetadata', init);
-      if (video.readyState >= 1) { init(); reveal(); }
+      // Safari refuses the file outright when the server lacks range support.
+      video.addEventListener('error', () => {
+        if (!video.src.startsWith('blob:')) loadIntoMemory();
+      });
+      // Phones get a light H.264 file: the full one is 3240px 10-bit HEVC.
+      video.src = matchMedia('(max-width: 767px), (pointer: coarse)').matches
+        ? 'tree-rotation-mobile.mp4'
+        : 'tree-rotation.mp4';
 
       function play() {
         if (playPending) return;
@@ -209,34 +244,91 @@
           });
       }
 
-      stage.addEventListener('pointerdown', (e) => {
-        if (!duration || pointerId !== null || e.button !== 0) return;
+      function startDrag(x, y, lockedAxis) {
         if (mode === 'spin') time = video.currentTime;
         video.pause();
         mode = 'drag';
-        pointerId = e.pointerId;
-        startX = e.clientX;
+        startX = x;
+        startY = y;
+        axis = lockedAxis;
         startTime = target = time;
-        canPlay = true;            // a gesture may unlock playback
-        stage.setPointerCapture(e.pointerId);
         stage.classList.add('is-dragging');
-      });
+      }
 
-      stage.addEventListener('pointermove', (e) => {
-        if (e.pointerId !== pointerId) return;
-        target = startTime + ((e.clientX - startX) / window.innerWidth) * duration * LOOPS_PER_WIDTH;
-      });
+      function moveDrag(x, y) {
+        const dx = x - startX;
+        const dy = y - startY;
+        if (!axis) {
+          if (Math.hypot(dx, dy) < AXIS_SLOP) return;
+          axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
+        }
+        // Swiping up (scrolling down) turns the tree forward, like dragging right.
+        const moved = axis === 'y' ? -dy : dx;
+        target = startTime + (moved / window.innerWidth) * duration * LOOPS_PER_WIDTH;
+      }
 
-      const release = (e) => {
-        if (e.pointerId !== pointerId) return;
-        pointerId = null;
+      function endDrag(isGesture) {
         mode = 'settle';
         velocity = Math.max(-duration, Math.min(duration, velocity));
         stage.classList.remove('is-dragging');
+        // Autoplay was blocked (e.g. Low Power Mode): playing inside a gesture unlocks it.
+        if (!canPlay && isGesture) {
+          canPlay = true;
+          play();
+        }
+      }
+
+      // Mouse and pen.
+      stage.addEventListener('pointerdown', (e) => {
+        if (!duration || e.pointerType === 'touch' || touchId !== null) return;
+        if (!e.isPrimary || e.button !== 0) return;
+        pointerId = e.pointerId;
+        startDrag(e.clientX, e.clientY, 'x');
+        stage.setPointerCapture(e.pointerId);
+      });
+      stage.addEventListener('pointermove', (e) => {
+        if (e.pointerId === pointerId) moveDrag(e.clientX, e.clientY);
+      });
+      const release = (e) => {
+        if (e.pointerId !== pointerId) return;
+        pointerId = null;
+        endDrag(e.type === 'pointerup');
       };
       stage.addEventListener('pointerup', release);
       stage.addEventListener('pointercancel', release);
       stage.addEventListener('lostpointercapture', release);
+
+      // Touch uses raw touch events: browsers cancel touch pointer events when they think
+      // a swipe is a scroll. On the window, so swipes starting on the contact text count.
+      const findTouch = (list) => [...list].find((t) => t.identifier === touchId);
+
+      window.addEventListener('touchstart', (e) => {
+        if (touchId !== null) {
+          if (findTouch(e.touches)) {
+            if (e.touches.length > 1) { touchId = null; endDrag(false); } // pinch zoom
+            return;
+          }
+          touchId = null;          // its touchend never arrived
+        }
+        if (!duration || pointerId !== null || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        touchId = t.identifier;
+        startDrag(t.clientX, t.clientY, null);
+      }, { passive: true });
+
+      window.addEventListener('touchmove', (e) => {
+        if (e.touches.length === 1 && e.cancelable) e.preventDefault(); // no scroll or bounce
+        const t = touchId !== null && findTouch(e.touches);
+        if (t) moveDrag(t.clientX, t.clientY);
+      }, { passive: false });
+
+      const touchDone = (e) => {
+        if (touchId === null || !findTouch(e.changedTouches)) return;
+        touchId = null;
+        endDrag(e.type === 'touchend');
+      };
+      window.addEventListener('touchend', touchDone);
+      window.addEventListener('touchcancel', touchDone);
 
       function tick(now) {
         const dt = Math.min((now - last) / 1000, 0.1);
